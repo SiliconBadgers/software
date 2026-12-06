@@ -1,4 +1,4 @@
-"""Matmul tiling contracts; standard-library only, without tensor execution."""
+"""Matmul tiling contracts; standard-library only."""
 from collections import Counter
 from pathlib import Path
 import sys
@@ -89,6 +89,42 @@ class MatmulTiling(unittest.TestCase):
             self.assertEqual({(t.m0, t.n0) for t in run}, {(run[0].m0, run[0].n0)})
             self.assertEqual([t.k0 for t in run], list(range(0, k, 8)))
             self.assertTrue(run[-1].write_output)
+
+    def test_accumulate(self):
+        """Replaying tiles through one accumulator with their flags reproduces an untiled matmul."""
+        for m, n, k, limits in ((5, 3, 7, (2, 2, 2)), (17, 33, 20, (8, 16, 8)),
+                                (3, 1, 9, (2, 2, 4))):
+            with self.subTest(m=m, n=n, k=k, limits=limits):
+                a = [[(i * 7 + p * 3) % 11 - 5 for p in range(k)] for i in range(m)]
+                b = [[(p * 5 + j * 2) % 13 - 6 for j in range(n)] for p in range(k)]
+                expected = [[sum(a[i][p] * b[p][j] for p in range(k)) for j in range(n)]
+                            for i in range(m)]
+                c = [[None] * n for _ in range(m)]
+                acc = None
+                for t in tiles(m, n, k, limits):
+                    if t.clear_acc:
+                        acc = [[0] * t.n for _ in range(t.m)]
+                    self.assertIsNotNone(acc, "a K chunk continued without a cleared accumulator")
+                    for i in range(t.m):
+                        for j in range(t.n):
+                            acc[i][j] += sum(a[t.m0 + i][p] * b[p][t.n0 + j]
+                                             for p in range(t.k0, t.k0 + t.k))
+                    if t.write_output:
+                        for i in range(t.m):
+                            for j in range(t.n):
+                                self.assertIsNone(c[t.m0 + i][t.n0 + j], "output written twice")
+                                c[t.m0 + i][t.n0 + j] = acc[i][j]
+                        acc = None
+                self.assertEqual(c, expected)
+
+    def test_soc_k_slices(self):
+        """Matches the SoC experiment host's K slicing (soc sim/workload_probe.cpp): steps of 8."""
+        for n, k in ((7, 2048), (1, 2048), (7, 20)):
+            with self.subTest(n=n, k=k):
+                result = tiles(8, n, k, (8, 16, 8))
+                self.assertTrue(all((t.m0, t.n0, t.m, t.n) == (0, 0, 8, n) for t in result))
+                self.assertEqual([(t.k0, t.k) for t in result],
+                                 [(s, min(8, k - s)) for s in range(0, k, 8)])
 
     def test_validate(self):
         """Bad tile sizes, a non-plan input and malformed tiles are rejected, including by tiles()."""
