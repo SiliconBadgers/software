@@ -28,7 +28,7 @@ import os
 import sys
 import zlib
 
-from .plan import MatmulPlan
+from .tile import TiledMatmul
 
 SCHEMA = "siliconbadgers.compiler-movement.v0"
 MIB = 1024 * 1024
@@ -113,36 +113,9 @@ MATRIX_INTERFACE_GAPS = [
     "this planner keeps every operand row-major in its logical shape",
     "alignment: the proposed unit expects 512-byte-aligned A, B and C bases; this planner "
     "aligns buffers and transfers but points MATRIX bases at offsets inside rows",
-    "tile shape: the proposed unit has an 8 x 8 output tile by default; the stub tiler "
-    "uses D's 8/16/8 placeholder",
+    "tile shape: the proposed unit has an 8 x 8 output tile by default; the CLI default "
+    "uses D's 8/16/8 placeholder limits",
 ]
-
-
-# --------------------------------------------------------------------------
-# Tiles. The fields follow the TiledMatmul / MatmulTile shape agreed with D
-# (Anu, 2026-10-28): the plan, maximum tile sizes and an iterator in run order
-# with k innermost. StubTiledMatmul stands in until D's tiler lands.
-# --------------------------------------------------------------------------
-
-MatmulTile = namedtuple("MatmulTile", "tensor_id m0 n0 k0 m n k clear_acc write_output")
-
-
-@dataclass(frozen=True)
-class StubTiledMatmul:
-    plan: MatmulPlan
-    tile_m: int = 8
-    tile_n: int = 16
-    tile_k: int = 8
-
-    def tiles(self):
-        p = self.plan
-        for m0 in range(0, p.m, self.tile_m):
-            for n0 in range(0, p.n, self.tile_n):
-                for k0 in range(0, p.k, self.tile_k):
-                    yield MatmulTile(p.tensor_id, m0, n0, k0,
-                                     min(self.tile_m, p.m - m0), min(self.tile_n, p.n - n0),
-                                     min(self.tile_k, p.k - k0),
-                                     k0 == 0, k0 + self.tile_k >= p.k)
 
 
 # --------------------------------------------------------------------------
@@ -176,11 +149,14 @@ class MovementPlan:
 
     def __init__(self, tiled, target=TargetMemory()):
         target.validate()
+        if not isinstance(tiled, TiledMatmul):
+            raise MovementError("movement planning takes a TiledMatmul (issue 28, item D)")
+        try:
+            tiled.validate()
+        except ValueError as error:
+            raise MovementError(str(error)) from error
         self.tiled, self.target, self.plan = tiled, target, tiled.plan
         p, t = self.plan, target
-        for name in ("tile_m", "tile_n", "tile_k"):
-            if type(getattr(tiled, name)) is not int or getattr(tiled, name) < 1:
-                raise MovementError(f"{name} must be a positive integer")
         self.pitch = {"a": p.k * t.a_bytes, "b": p.n * t.b_bytes, "c": p.n * t.c_bytes}
         self.tensor_bytes = {"a": p.m * p.k * t.a_bytes, "b": p.k * p.n * t.b_bytes,
                              "c": p.m * p.n * t.c_bytes}
@@ -321,7 +297,7 @@ def main(argv=None):
     parser.add_argument("capture", help="captured phase JSON or JSON.gz")
     parser.add_argument("--phase", required=True, choices=("prefill", "decode"))
     parser.add_argument("--tensor-id", type=int, required=True)
-    parser.add_argument("--tile", default="8,16,8", help="tile_m,tile_n,tile_k (stub tiler)")
+    parser.add_argument("--tile", default="8,16,8", help="maximum tile_m,tile_n,tile_k")
     parser.add_argument("--sram-bytes", type=int, default=TargetMemory.sram_bytes)
     parser.add_argument("--reuse-after", choices=sorted(REUSE_EVENTS), default="inputs_released")
     parser.add_argument("--commands-out",
@@ -338,7 +314,7 @@ def main(argv=None):
         tm, tn, tk = (int(v) for v in args.tile.split(","))
         plan = lower_matmul(Graph(args.capture, args.phase), args.tensor_id)
         target = TargetMemory(sram_bytes=args.sram_bytes, reuse_after=args.reuse_after)
-        movement = MovementPlan(StubTiledMatmul(plan, tm, tn, tk), target)
+        movement = MovementPlan(TiledMatmul(plan, tm, tn, tk), target)
         result = check(movement)
     except (EOFError, OSError, KeyError, TypeError, ValueError, zlib.error) as error:
         parser.error(str(error))

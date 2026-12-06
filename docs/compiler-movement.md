@@ -21,7 +21,7 @@ uv run --locked python -m sbengine.codegen.movement \
   --phase prefill --tensor-id 18 > ../build/compiler/movement-18.json
 ```
 
-Options: `--tile M,N,K` (stub tiler, default `8,16,8`), `--sram-bytes`,
+Options: `--tile M,N,K` (maximum tile sizes for D's `TiledMatmul`, default `8,16,8`), `--sram-bytes`,
 `--reuse-after {complete,inputs_released}` and `--commands-out PATH` for every
 command as JSON lines. `--commands-out` only creates a new file: it refuses a
 path that already exists or that resolves to the input capture.
@@ -52,10 +52,11 @@ The output store waits for the last writer's 3j+3, which waits until the
 output writes are committed to SRAM (Zeb, 2026-10-29). The Matrix unit's raw
 done signal can fire earlier (Abhi), so the plan never waits on it.
 
-Tiles follow the `TiledMatmul` / `MatmulTile` shape agreed with D (Anu): the
-plan, maximum tile sizes and an iterator in run order with k innermost.
-`StubTiledMatmul` stands in until D's tiler lands. The planner requires A
-panels (m blocks) to be visited in order, each once.
+Tiles come from D's `TiledMatmul` ([`tile.py`](../engine/sbengine/codegen/tile.py),
+#32): the plan, maximum tile sizes and an iterator in run order with k
+innermost. `MovementPlan` accepts only a `TiledMatmul` and calls its
+`validate()` first, so bad tile limits fail before planning. The planner
+requires A panels (m blocks) to be visited in order, each once.
 
 ## Checks
 
@@ -82,6 +83,8 @@ C's HBM bytes after the correct one, and a duplicate C store. Each must fail wit
 violation. Three CLI tests check that `--commands-out` writes a new file and
 leaves an existing file and the input capture unchanged.
 A plan built for `inputs_released` must fail when checked under `complete`.
+A tiler test checks that bad tile limits and anything other than a
+`TiledMatmul` are rejected.
 
 ```sh
 uv run --locked python -m unittest discover -s engine/tests -p test_movement.py -v
@@ -89,7 +92,7 @@ uv run --locked python -m unittest discover -s engine/tests -p test_movement.py 
 
 ## Projection result (tensor 18)
 
-`M=6144, N=128, K=2048`, stub tiles 8/16/8, default target:
+`M=6144, N=128, K=2048`, tile limits 8/16/8, default target:
 
 | Item | Value |
 | --- | --- |
@@ -118,7 +121,7 @@ target-specific packing and addressing step closes these gaps:
 | Operand roles | A = activations, B = weights | A = weights, B = activations (the plan's MUL_MAT roles) |
 | Layout | A k-major, B row-major | Every operand row-major in its logical shape |
 | Base alignment | A, B and C bases 512-byte aligned | Buffers and transfers row-aligned; MATRIX bases point inside rows |
-| Output tile | 8 x 8 by default | D's 8/16/8 placeholder through the stub tiler |
+| Output tile | 8 x 8 by default | D's 8/16/8 placeholder limits |
 
 Command and byte counts therefore describe this symbolic schedule, not the
 command stream the proposed unit would receive.
