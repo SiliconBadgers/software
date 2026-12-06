@@ -176,6 +176,49 @@ class SymbolicMatmul(unittest.TestCase):
                 # The declared BF16 tensor contains 35 two-byte elements.
                 self.rejected(raw)
 
+    def test_invalid_matmul_outputs_and_parameters_are_diagnosed(self):
+        for corruption in ("f16", "i8", "short parameters", "long parameters"):
+            with self.subTest(corruption=corruption):
+                raw = copy.deepcopy(self.capture)
+                output = raw["tensors"][2]
+                if corruption in ("f16", "i8"):
+                    size = 2 if corruption == "f16" else 1
+                    output.update(dtype=corruption, strides_bytes=[size, 5 * size, 15 * size, 15 * size],
+                                  span_bytes=15 * size, logical_bytes=15 * size)
+                else:
+                    output["op_params_i32"] = [0] * (15 if corruption == "short parameters" else 17)
+                graph = self.graph(raw)
+                with self.assertRaises(LoweringError):
+                    lower_matmul(graph, 30)
+                for selected in (None, 30):
+                    report = compile_graph(graph, tensor_id=selected)
+                    self.assertEqual(report.plans, ())
+                    self.assertEqual([(d.tensor_id, d.op) for d in report.diagnostics], [(30, "MUL_MAT")])
+                    flags = () if selected is None else ("--tensor-id", "30")
+                    for partial in (False, True):
+                        result = self.cli(graph, *flags, *(("--allow-partial",) if partial else ()))
+                        self.assertEqual(result.returncode, 0 if partial else 2, result.stderr)
+                        self.assertNotIn("Traceback", result.stderr)
+                        self.assertEqual(json.loads(result.stdout), report.to_dict())
+
+    def test_matmul_record_validation_cannot_bypass_source_contract(self):
+        report = compile_graph(self.graph())
+        plan = report.plans[0]
+        outputs = [replace(plan.c, storage_id=40),
+                   replace(plan.c, offset_bytes=4, storage_span_bytes=64)]
+        for dtype, size in (("f16", 2), ("i8", 1)):
+            outputs.append(replace(plan.c, dtype=dtype, strides_bytes=(size, 5 * size, 15 * size, 15 * size),
+                                   storage_span_bytes=15 * size, span_bytes=15 * size, logical_bytes=15 * size))
+        invalid = [replace(plan, c=output) for output in outputs]
+        invalid.extend(replace(plan, op_params_i32=values) for values in
+                       ((), (0,) * 15, (0,) * 17, (True,) + (0,) * 15, (2**31,) + (0,) * 15))
+        for candidate in invalid:
+            with self.subTest(output=candidate.c, parameters=candidate.op_params_i32):
+                with self.assertRaises(ValueError):
+                    candidate.validate()
+                with self.assertRaises(ValueError):
+                    replace(report, plans=(candidate,)).to_json()
+
     def test_operation_description_cannot_override_a_different_operation(self):
         raw = copy.deepcopy(self.capture)
         raw["tensors"][2]["op"] = "ADD"
@@ -200,30 +243,134 @@ class SymbolicMatmul(unittest.TestCase):
                           span_bytes=size, logical_bytes=size)
         unrelated = copy.deepcopy(raw["tensors"][1])
         unrelated.update(id=22, name="fixture.unrelated")
+        indices = copy.deepcopy(unrelated)
+        indices.update(id=23, name="fixture.row_indices", dtype="i64",
+                       strides_bytes=[8] * 4, span_bytes=8, logical_bytes=8)
         view = copy.deepcopy(raw["tensors"][1])
         view.update(id=21, name="fixture.view", sources=[{"slot": 0, "tensor": 20}])
-        raw["tensors"].extend([unrelated, view])
+        raw["tensors"].extend([unrelated, indices, view])
         raw["tensors"][2]["sources"][1]["tensor"] = 21
         raw["scheduled_nodes"] = [21, 30]
-        for operation in ("VIEW", "RESHAPE", "PERMUTE", "TRANSPOSE", "CPY"):
-            sources = ([{"slot": 0, "tensor": 22}, {"slot": 1, "tensor": 20}]
-                       if operation == "CPY" else [{"slot": 0, "tensor": 20}])
+        for operation in ("VIEW", "RESHAPE", "PERMUTE", "TRANSPOSE", "CPY", "SET_ROWS", "SCALE", "ADD", "MUL"):
+            operands = {"CPY": (22, 20), "SET_ROWS": (22, 23, 20),
+                        "ADD": (20, 22), "MUL": (20, 22)}.get(operation, (20,))
+            sources = [{"slot": slot, "tensor": tid} for slot, tid in enumerate(operands)]
             view.update(op=operation, op_desc=operation, view_source=20,
                         sources=sources,
                         op_params_i32=([0, 1, 2, 3] + [0] * 12 if operation == "PERMUTE" else [0] * 16))
             self.assertEqual(lower_matmul(self.graph(raw), 30).b.storage_id, 20)
-            for backing in (-1, 22):
+            for backing in ((22,) if operation in ("SCALE", "ADD", "MUL") else (-1, 22)):
                 with self.subTest(operation=operation, backing=backing):
                     view["view_source"] = backing
                     graph = self.graph(raw)
                     with self.assertRaisesRegex(ValueError, "backing storage"):
                         compile_graph(graph)
-                    for flags in ((), ("--allow-partial",)):
+                    with self.assertRaisesRegex(ValueError, "backing storage"):
+                        compile_graph(graph, tensor_id=30)
+                    for flags in ((), ("--allow-partial",), ("--tensor-id", "30", "--allow-partial")):
                         result = self.cli(graph, *flags)
                         self.assertEqual(result.returncode, 2, result.stderr)
                         self.assertEqual(result.stdout, "")
                         self.assertIn("backing storage", result.stderr)
                         self.assertNotIn("Traceback", result.stderr)
+
+    def test_invalid_source_contracts_cannot_hide_behind_selection(self):
+        for corruption in ("weight flag", "matmul backing", "RESHAPE count", "RESHAPE layout", "TRANSPOSE", "PERMUTE"):
+            with self.subTest(corruption=corruption):
+                raw = self.with_matmul_chain() if corruption == "matmul backing" else copy.deepcopy(self.capture)
+                selected_id = 70 if corruption == "matmul backing" else 30
+                source = raw["tensors"][1]
+                if corruption == "weight flag":
+                    source["weight_buffer"] = "false"
+                elif corruption == "matmul backing":
+                    output = raw["tensors"][2]
+                    owner = copy.deepcopy(output)
+                    owner.update(id=40, op="NONE", op_desc="NONE", sources=[])
+                    raw["tensors"].append(owner)
+                    output["view_source"] = 40
+                else:
+                    operation = corruption.split()[0]
+                    view = copy.deepcopy(source)
+                    view.update(id=40, op=operation, op_desc=operation, view_source=20,
+                                sources=[{"slot": 0, "tensor": 20}])
+                    if corruption == "RESHAPE count":
+                        view.update(shape=[7, 2, 1, 1], elements=14, strides_bytes=[4, 28, 56, 56],
+                                    span_bytes=56, logical_bytes=56)
+                    elif corruption == "RESHAPE layout":
+                        source["contiguous"] = False
+                    elif corruption == "PERMUTE":
+                        view["op_params_i32"] = [1, 0, 2, 3] + [0] * 12
+                    raw["tensors"].append(view)
+                    raw["scheduled_nodes"].insert(0, 40)
+                graph = self.graph(raw)
+                for selected in (None, selected_id):
+                    with self.assertRaises(ValueError):
+                        compile_graph(graph, tensor_id=selected)
+                with self.assertRaises(LoweringError):
+                    lower_matmul(graph, selected_id)
+                for flags in ((), ("--allow-partial",), ("--tensor-id", str(selected_id), "--allow-partial")):
+                    result = self.cli(graph, *flags)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertEqual(result.stdout, "")
+                    self.assertIn("error:", result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+
+    def test_malformed_copies_cannot_hide_behind_selection_or_partial_reports(self):
+        for corruption in ("empty self source", "element count"):
+            with self.subTest(corruption=corruption):
+                raw = copy.deepcopy(self.capture)
+                source = copy.deepcopy(raw["tensors"][1])
+                source.update(id=40, shape=[0, 3, 1, 1], strides_bytes=[4, 0, 0, 0],
+                              elements=0, span_bytes=0, logical_bytes=0)
+                copied = copy.deepcopy(source if corruption == "empty self source" else raw["tensors"][1])
+                copied.update(id=41, op="CPY", op_desc="CPY")
+                operands = (41, 40) if corruption == "empty self source" else (40, 41)
+                copied.update(view_source=40 if corruption == "empty self source" else -1,
+                              sources=[{"slot": slot, "tensor": tid} for slot, tid in enumerate(operands)])
+                raw["tensors"].extend([source, copied])
+                raw["scheduled_nodes"] = [41, 30]
+                graph = self.graph(raw)
+                for selected in (None, 30):
+                    with self.assertRaises(ValueError):
+                        compile_graph(graph, tensor_id=selected)
+                with self.assertRaises(LoweringError):
+                    lower_matmul(graph, 30)
+                for flags in ((), ("--allow-partial",), ("--tensor-id", "30", "--allow-partial")):
+                    result = self.cli(graph, *flags)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertEqual(result.stdout, "")
+                    self.assertIn("error:", result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+
+    def test_owning_arithmetic_and_reshaped_copy_keep_unsupported_work_visible(self):
+        for operation in ("SCALE", "ADD", "MUL", "CPY"):
+            with self.subTest(operation=operation):
+                raw = copy.deepcopy(self.capture)
+                source = copy.deepcopy(raw["tensors"][1])
+                source.update(id=40)
+                output = copy.deepcopy(raw["tensors"][1])
+                output.update(id=41, op=operation, op_desc=operation,
+                              sources=[{"slot": 0, "tensor": 40}])
+                if operation in ("ADD", "MUL"):
+                    output["sources"].append({"slot": 1, "tensor": 20})
+                if operation == "CPY":
+                    source.update(shape=[21, 1, 1, 1], strides_bytes=[4, 84, 84, 84])
+                    output.update(view_source=20)
+                    output["sources"].append({"slot": 1, "tensor": 20})
+                raw["tensors"].extend([source, output])
+                raw["scheduled_nodes"] = [41, 30]
+                raw["tensors"][2]["sources"][1]["tensor"] = 41
+                graph = self.graph(raw)
+                report = compile_graph(graph)
+                self.assertEqual([(d.tensor_id, d.op) for d in report.diagnostics], [(41, operation)])
+                self.assertEqual([p.tensor_id for p in report.plans], [30])
+                self.assertEqual(report.plans[0].dependencies, (41,))
+                partial = self.cli(graph, "--allow-partial")
+                self.assertEqual(partial.returncode, 0, partial.stderr)
+                self.assertEqual(json.loads(partial.stdout), json.loads(report.to_json()))
+                selected = self.cli(graph, "--tensor-id", "30")
+                self.assertEqual(selected.returncode, 0, selected.stderr)
+                self.assertEqual(json.loads(selected.stdout)["source"]["external_dependency_tensor_ids"], [41])
 
     def test_selectors_require_integer_tensor_ids(self):
         raw = copy.deepcopy(self.capture)
@@ -247,7 +394,7 @@ class SymbolicMatmul(unittest.TestCase):
     def test_output_alias_of_an_input_is_rejected(self):
         raw = copy.deepcopy(self.capture)
         raw["tensors"][2].update(view_source=20, view_offset_bytes=0)
-        with self.assertRaisesRegex(LoweringError, "output aliases"):
+        with self.assertRaisesRegex(LoweringError, "output.*storage"):
             lower_matmul(self.graph(raw), 30)
 
     def test_nested_input_views_preserve_owner_and_cumulative_offset(self):
@@ -439,6 +586,63 @@ class SymbolicMatmul(unittest.TestCase):
         self.assertEqual(full.plans[0].dependencies, (21,))
         selected = json.loads(compile_graph(graph, tensor_id=30).to_json())
         self.assertEqual(selected["source"]["external_dependency_tensor_ids"], [21])
+
+    def test_zero_element_owning_cast_is_skipped_by_api_and_cli(self):
+        raw = copy.deepcopy(self.capture)
+        source = copy.deepcopy(raw["tensors"][1])
+        source.update(id=40, name="fixture.empty_input", shape=[0, 1, 1, 1],
+                      strides_bytes=[4, 0, 0, 0], elements=0, span_bytes=0, logical_bytes=0)
+        cast = copy.deepcopy(source)
+        # ggml_cast owns its result and uses itself as the CPY destination.
+        cast.update(id=41, name="fixture.empty_cast", op="CPY", op_desc="CPY",
+                    dtype="f16", strides_bytes=[2, 0, 0, 0],
+                    sources=[{"slot": 0, "tensor": 40}, {"slot": 1, "tensor": 41}])
+        raw["tensors"].extend([source, cast])
+        raw["scheduled_nodes"] = [41, 30]
+        graph = self.graph(raw)
+        for selected in (None, 30):
+            with self.subTest(api_tensor_id=selected):
+                report = compile_graph(graph, tensor_id=selected)
+                self.assertEqual(report.source_order, (30,))
+                self.assertEqual([plan.tensor_id for plan in report.plans], [30])
+                self.assertEqual(report.diagnostics, ())
+        for flags in ((), ("--tensor-id", "30"), ("--allow-partial",)):
+            with self.subTest(cli_flags=flags):
+                result = self.cli(graph, *flags)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout)["counts"],
+                                 {"total": 1, "planned": 1, "unsupported": 0})
+
+    def test_nonempty_owning_cast_reports_unsupported_work_and_retains_dependencies(self):
+        for feeds_matmul in (False, True):
+            with self.subTest(feeds_matmul=feeds_matmul):
+                raw = copy.deepcopy(self.capture)
+                source = copy.deepcopy(raw["tensors"][0])
+                source.update(id=40, name="fixture.cast_input", dtype="f32", weight_buffer=False,
+                              strides_bytes=[4, 28, 140, 140], span_bytes=140, logical_bytes=140)
+                cast = copy.deepcopy(raw["tensors"][0])
+                cast.update(id=41, name="fixture.cast", op="CPY", op_desc="CPY", dtype="f16",
+                            weight_buffer=False,
+                            sources=[{"slot": 0, "tensor": 40}, {"slot": 1, "tensor": 41}])
+                raw["tensors"].extend([source, cast])
+                raw["scheduled_nodes"] = [41, 30]
+                if feeds_matmul:
+                    raw["tensors"][2]["sources"][0]["tensor"] = 41
+                graph = self.graph(raw)
+                full = compile_graph(graph)
+                self.assertEqual([(d.tensor_id, d.op) for d in full.diagnostics], [(41, "CPY")])
+                self.assertEqual([plan.tensor_id for plan in full.plans], [30])
+                dependencies = [41] if feeds_matmul else []
+                self.assertEqual(list(full.plans[0].dependencies), dependencies)
+                for flags, status in (((), 2), (("--allow-partial",), 0)):
+                    result = self.cli(graph, *flags)
+                    self.assertEqual(result.returncode, status, result.stderr)
+                    self.assertEqual(json.loads(result.stdout), json.loads(full.to_json()))
+                selected = json.loads(compile_graph(graph, tensor_id=30).to_json())
+                self.assertEqual(selected["source"]["external_dependency_tensor_ids"], dependencies)
+                result = self.cli(graph, "--tensor-id", "30")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout), selected)
 
     def test_cli_reports_partial_work_and_requires_explicit_allow_partial(self):
         graph = self.graph(self.with_unsupported())
