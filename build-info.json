@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "sha": "49966c403e99d68f3d2de0793de0761c834d80ad",
+  "sha": "2ed3dab25ff88506def6cdc7b42d4471451c6c3e",
   "ref": "main",
   "preview": false,
   "work": [
@@ -15,9 +15,9 @@
       "state": "open"
     },
     {
-      "merged_at": null,
+      "merged_at": "2026-12-06T05:52:57Z",
       "number": 32,
-      "state": "open"
+      "state": "closed"
     },
     {
       "merged_at": null,
