@@ -5,22 +5,37 @@ from collections import defaultdict
 import csv
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import time
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path[:0] = [str(ROOT / "engine"), str(ROOT / "core")]
 
 from cdfg import Graph
 from sbengine.codegen.lower import compile_graph
-from sbengine.codegen.movement import MovementPlan, StubTiledMatmul, TargetMemory, round_up
+from sbengine.codegen.movement import MovementPlan, StubTiledMatmul, TargetMemory
 from sbengine.codegen.movement_check import check
 
 DEFAULT_CAPTURES = ROOT / "results/2026-09-27_1839_windows-2/graphs/pp128-fa-on"
 MIB = 1024 * 1024
-OUTPUT = ROOT / "build/compiler/movement-profile/2026-11-12"
+OUTPUT = ROOT / "build/compiler/movement-profile"
+
+
+def new_output(path=None):
+    """Reserve a fresh directory inside the repository's ignored build tree."""
+    base = (ROOT / "build").resolve()
+    if path is None:
+        OUTPUT.mkdir(parents=True, exist_ok=True)
+        return Path(tempfile.mkdtemp(prefix="run-", dir=OUTPUT))
+    path = Path(path).resolve()
+    if not path.is_relative_to(base) or path == base:
+        raise ValueError("output must be a new directory inside build/")
+    path.mkdir(parents=True, exist_ok=False)
+    return path
 
 
 def sha256(path):
@@ -31,30 +46,26 @@ def sha256(path):
     return digest.hexdigest()
 
 
-def required_sram(plan, tile_m, target):
-    """Match the planner's resident B/C and two A-panel allocations."""
-    row = target.row_bytes
-    return (round_up(plan.k * plan.n * target.b_bytes, row)
-            + round_up(plan.m * plan.n * target.c_bytes, row)
-            + target.a_slots * round_up(tile_m * plan.k * target.a_bytes, row))
-
-
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--captures", type=Path, default=DEFAULT_CAPTURES)
     parser.add_argument("--sram-bytes", type=int, default=8 * MIB)
     parser.add_argument("--tile", default="8,16,8", help="symbolic M,N,K tile limits")
-    args = parser.parse_args()
+    parser.add_argument("--output", type=Path, help="new output directory inside build/")
+    args = parser.parse_args(argv)
     tm, tn, tk = (int(part) for part in args.tile.split(","))
     if min(tm, tn, tk, args.sram_bytes) < 1:
         parser.error("tile dimensions and SRAM budget must be positive")
+    TargetMemory(sram_bytes=args.sram_bytes).validate()
+    output = new_output(args.output)
+    print(f"Output: {output}", flush=True)
 
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT,
                                        text=True).strip()
     rows = []
     captures = {}
     for phase in ("prefill", "decode"):
-        capture = args.captures / f"{phase}.json.gz"
+        capture = (args.captures / f"{phase}.json.gz").resolve()
         graph = Graph(str(capture), phase)
         compiled = compile_graph(graph)
         matmul_nodes = sum(node.op == "MUL_MAT" for node in graph.nodes)
@@ -63,23 +74,22 @@ def main():
         groups = defaultdict(list)
         for plan in compiled.plans:
             groups[(plan.m, plan.n, plan.k)].append(plan)
-        captures[phase] = {"path": capture.relative_to(ROOT).as_posix(),
+        captures[phase] = {"path": Path(os.path.relpath(capture, ROOT)).as_posix(),
                            "sha256_compressed": sha256(capture),
                            "matmul_instances": matmul_nodes,
                            "distinct_shapes": len(groups)}
         for m, n, k in sorted(groups):
             representative = groups[(m, n, k)][0]
-            target = TargetMemory(sram_bytes=args.sram_bytes)
-            needed = required_sram(representative, tm, target)
-            fits = needed <= args.sram_bytes
-            # If a shape exceeds the assumed budget, use just enough capacity
-            # to report its hypothetical counts and mark that plan as unfit.
-            if not fits:
-                target = TargetMemory(sram_bytes=needed)
             print(f"{phase}: M={m} N={n} K={k}, instances={len(groups[(m,n,k)])}",
                   file=sys.stderr, flush=True)
             start = time.monotonic()
-            movement = MovementPlan(StubTiledMatmul(representative, tm, tn, tk), target)
+            # Ask the planner for its allocation rather than duplicating its formula.
+            tiled = StubTiledMatmul(representative, tm, tn, tk)
+            probe = MovementPlan(tiled, TargetMemory(sram_bytes=1 << 60))
+            needed = probe.sram_used
+            fits = needed <= args.sram_bytes
+            target = TargetMemory(sram_bytes=max(args.sram_bytes, needed))
+            movement = MovementPlan(tiled, target)
             checked = check(movement)
             if not checked["passed"]:
                 raise RuntimeError(f"{phase} {(m,n,k)}: {checked['violations'][:3]}")
@@ -115,7 +125,6 @@ def main():
             "unfit_instances": sum(row["instances"] for row in subset if not row["fits_budget"]),
         }
 
-    OUTPUT.mkdir(parents=True, exist_ok=True)
     payload = {"schema": "siliconbadgers.movement-sweep.v0",
                "planner_revision": revision,
                "python_version": sys.version.split()[0],
@@ -126,8 +135,9 @@ def main():
                           "a_slots": 2, "reuse_after": "inputs_released",
                           "block_scaling": False},
                "rows": rows, "weighted_totals": totals}
-    (OUTPUT / "summary.json").write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    with (OUTPUT / "summary.csv").open("w", newline="", encoding="utf-8") as handle:
+    with (output / "summary.json").open("x", encoding="utf-8") as handle:
+        handle.write(json.dumps(payload, indent=2) + "\n")
+    with (output / "summary.csv").open("x", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)

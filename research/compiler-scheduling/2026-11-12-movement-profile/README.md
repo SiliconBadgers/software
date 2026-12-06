@@ -1,6 +1,6 @@
 # Qwen movement-planner sweep, 2026-11-12
 
-This profiles the captured `pp128-fa-on` Qwen matmuls for [software issue #28](https://github.com/SiliconBadgers/software/issues/28), Task E. It runs Yoon's symbolic movement planner once for each distinct `(M, N, K)` shape in prefill and decode, then weights each result by its number of instances in that phase. A second pass invoked Yoon's `python -m sbengine.codegen.movement` CLI once per shape; all 14 outputs matched the table. Generated summaries, verification records and raw per-shape CLI JSON live under ignored `build/compiler/movement-profile/2026-11-12/`.
+This profiles the captured `pp128-fa-on` Qwen matmuls for [software issue #28](https://github.com/SiliconBadgers/software/issues/28), Task E. It runs Yoon's symbolic movement planner once for each distinct `(M, N, K)` shape in prefill and decode, then weights each result by its number of instances in that phase. A second pass invoked Yoon's `python -m sbengine.codegen.movement` CLI once per shape; all 14 outputs matched the table. Each new sweep creates a fresh ignored directory under `build/compiler/movement-profile/`; summaries, verification records and raw per-shape CLI JSON stay there.
 
 ## Main result
 
@@ -12,6 +12,8 @@ All seven shapes in each phase fit the planner's **assumed fully usable 8 MiB SR
 | Decode, one token | 187 | 29,394,944 | 102,910 | 1,881,757,696 B | 3,297,280 B | 1,028,096 B |
 
 The totals sum command and transfer counts across all 187 matmul instances. Peak SRAM is the maximum allocation for any single plan, not a sum. The output head (`248320 × 1 × 2048`) alone accounts for 7,946,240 symbolic MATRIX commands and 508,561,408 B of HBM reads in either phase under the 8/16/8 tile setting.
+
+The **29.4 million MATRIX commands per decode token** are useful input to Task B and Zeb's tile-limit decisions. Illustratively, at 20 bytes per command they would require 587,898,880 B (0.588 GB) of Matrix records per token, about 31% of the modeled HBM-to-SRAM payload. The record size is an assumption, not a frozen encoding. With N=1, increasing tile_n cannot lower the count; larger M or K per command can.
 
 ## One run per shape
 
@@ -44,13 +46,16 @@ Counts and traffic below are **per matmul instance**. Every row passed `movement
 From the repository root:
 
 ```sh
-python research/compiler-scheduling/2026-11-12-movement-profile/sweep.py
-python research/compiler-scheduling/2026-11-12-movement-profile/verify_cli.py
+python research/compiler-scheduling/2026-11-12-movement-profile/sweep.py --output build/compiler/movement-profile/my-new-run
+python research/compiler-scheduling/2026-11-12-movement-profile/verify_cli.py build/compiler/movement-profile/my-new-run
+python -m unittest discover -s tests -p test_movement_profile.py -v
 python -m unittest discover -s engine/tests -p test_movement.py -q
 python scripts/check_boundaries.py
 ```
 
-The sweep script lowers all active `MUL_MAT` nodes in each capture, groups the resulting plans by shape, runs `MovementPlan` and the independent checker once per shape, and multiplies each row by its graph frequency. All 187 captured matmuls lowered in each phase; all 14 representative plans passed the checker. The verification script reruns the exact CLI command Yoon specified for the representative tensor ID of each shape and checks SRAM use, command counts, bytes moved, and checker status against the sweep. All 14 CLI runs matched. The existing movement suite passed 20 tests.
+The sweep script lowers all active `MUL_MAT` nodes in each capture, groups the resulting plans by shape, runs `MovementPlan` and the independent checker once per shape, and multiplies each row by its graph frequency. All 187 captured matmuls lowered in each phase; all 14 representative plans passed the checker. All 14 CLI runs matched the original table. The original movement suite passed 20 tests; the updated checker at `5b48754` passes 22.
+
+Omit `--output` for a unique generated run directory; an explicitly named directory must not exist and must be under `build/`. Verification also rejects existing output. `--captures`, `--tile` and `--sram-bytes` remain configurable: verification reads them from that run's saved summary and checks capture hashes before running. It checks the selected SRAM budget, including the expected CLI rejection for a shape that does not fit. Such rows have hypothetical counts checked separately at the planner's required capacity and retain `fits_selected_budget: false`. Required capacity comes from the planner's allocation, not a duplicated formula. The five study tests exercise changed settings, an unfit budget, overwrite rejection, fresh output directories, output location, and changed-capture rejection.
 
 ## Interpretation limits
 
