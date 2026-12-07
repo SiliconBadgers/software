@@ -13,12 +13,24 @@ ENGINE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ENGINE))
 
 from sbengine.codegen import lower_matmul
-from sbengine.codegen.movement import (MovementError, MovementPlan, StubTiledMatmul,
-                                       TargetMemory, main, memory_done)
+from sbengine.codegen.movement import MovementError, MovementPlan, TargetMemory, main, memory_done
 from sbengine.codegen.movement_check import check
+from sbengine.codegen.tile import TiledMatmul
 from sbengine.graph import Graph
 
 FIXTURE = ENGINE / "tests/fixtures/compiler-matmul.json"
+
+
+def resized(plan, m, n, k):
+    """The fixture matmul with new M/N/K and consistent captured tensor records."""
+    def ref(tensor, inner, outer):
+        size = {"bf16": 2, "f32": 4}[tensor.dtype]
+        span = inner * outer * size
+        return dataclasses.replace(tensor, shape=(inner, outer, 1, 1),
+                                   strides_bytes=(size, inner * size, span, span),
+                                   span_bytes=span, logical_bytes=span, storage_span_bytes=span)
+    return dataclasses.replace(plan, m=m, n=n, k=k, a=ref(plan.a, k, m), b=ref(plan.b, k, n),
+                               c=ref(plan.c, m, n))
 
 
 def mutate(movement, transfers=None, matrix=None):
@@ -37,7 +49,7 @@ class MovementPlans(unittest.TestCase):
         cls.plan = lower_matmul(Graph(str(FIXTURE), "prefill"), 30)  # 5 x 7 times 7 x 3
 
     def movement(self, tiles=(2, 2, 2), **target):
-        return MovementPlan(StubTiledMatmul(self.plan, *tiles), TargetMemory(**target))
+        return MovementPlan(TiledMatmul(self.plan, *tiles), TargetMemory(**target))
 
     def kinds(self, movement):
         result = check(movement)
@@ -50,7 +62,7 @@ class MovementPlans(unittest.TestCase):
                 result = check(self.movement(tiles, reuse_after=reuse))
                 self.assertTrue(result["passed"], (tiles, reuse, result["violations"]))
                 self.assertEqual(result["observed"]["matrix"],
-                                 len(list(StubTiledMatmul(self.plan, *tiles).tiles())))
+                                 len(list(TiledMatmul(self.plan, *tiles).tiles())))
 
     def test_layout_rows_and_waits(self):
         movement = self.movement()
@@ -121,8 +133,7 @@ class MovementPlans(unittest.TestCase):
 
     def wide(self):
         """8 x 128 x 8: one A panel, a 4,096 B C written by eight 8 x 16 tiles."""
-        plan = dataclasses.replace(self.plan, m=8, n=128, k=8)
-        return MovementPlan(StubTiledMatmul(plan, 8, 16, 8))
+        return MovementPlan(TiledMatmul(resized(self.plan, 8, 128, 8), 8, 16, 8))
 
     def test_short_store_is_caught(self):
         self.assertTrue(check(self.wide())["passed"])
@@ -191,10 +202,23 @@ class MovementPlans(unittest.TestCase):
         with self.assertRaises(MovementError):
             self.movement(block_scaling=True)  # scale tables are not modeled yet
 
-    def test_tiles_must_visit_panels_in_order(self):
-        tiles = list(StubTiledMatmul(self.plan, 2, 2, 2).tiles())
+    def test_tiler_is_validated(self):
+        # MovementPlan calls TiledMatmul.validate(), so bad limits fail before planning.
+        for limits in [(0, 2, 2), (2, -1, 2), (2, 2, 1.5)]:
+            with self.assertRaises(MovementError):
+                MovementPlan(TiledMatmul(self.plan, *limits))
+        with self.assertRaises(MovementError):
+            MovementPlan(TiledMatmul("not a plan", 2, 2, 2))
 
-        class Reversed(StubTiledMatmul):
+        class Stub:                                  # only the shared tiler is accepted
+            plan, tile_m, tile_n, tile_k = self.plan, 2, 2, 2
+        with self.assertRaises(MovementError):
+            MovementPlan(Stub())
+
+    def test_tiles_must_visit_panels_in_order(self):
+        tiles = list(TiledMatmul(self.plan, 2, 2, 2).tiles())
+
+        class Reversed(TiledMatmul):
             def tiles(self):
                 return iter(tiles[::-1])
         with self.assertRaises(MovementError):

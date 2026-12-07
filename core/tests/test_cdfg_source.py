@@ -59,13 +59,24 @@ class SourceValidationTests(unittest.TestCase):
         return {node.tensor.id: [graph.nodes[i].tensor.id for i in deps[node.idx]]
                 for node in graph.nodes}
 
-    def copy_into_input(self):
+    def copy_into_input(self, op="CPY"):
         capture = deepcopy(self.capture)
         incoming = deepcopy(self.tensor(capture, 20))
         incoming.update(id=22, name="fixture.copy_source")
         copied = deepcopy(self.tensor(capture, 20))
-        copied.update(id=21, name="fixture.copy", op="CPY", op_desc="CPY", view_source=20,
+        copied.update(id=21, name="fixture.copy", op=op, op_desc=op, view_source=20,
                       sources=[{"slot": 0, "tensor": 22}, {"slot": 1, "tensor": 20}])
+        if op == "SCALE":
+            copied["sources"] = [{"slot": 0, "tensor": 20}]
+        elif op in {"ADD", "MUL"}:
+            copied["sources"] = [{"slot": 0, "tensor": 20}, {"slot": 1, "tensor": 22}]
+        elif op == "SET_ROWS":
+            indices = deepcopy(incoming)
+            indices.update(id=23, dtype="i64", shape=[3, 1, 1, 1], elements=3,
+                           strides_bytes=[8, 24, 24, 24], span_bytes=24, logical_bytes=24)
+            capture["tensors"].append(indices)
+            copied["sources"] = [{"slot": 0, "tensor": 22}, {"slot": 1, "tensor": 23},
+                                 {"slot": 2, "tensor": 20}]
         capture["tensors"].extend([incoming, copied])
         self.tensor(capture, 30)["sources"][1]["tensor"] = 21
         capture["scheduled_nodes"] = [21, 30]
@@ -76,9 +87,15 @@ class SourceValidationTests(unittest.TestCase):
         previous = 21
         ids = range(100, 100 + count)
         for tid in ids:
-            view = deepcopy(self.tensor(capture, 20))
+            view = deepcopy(self.tensor(capture, previous))
             view.update(id=tid, name=f"fixture.view_{tid}", op=op, op_desc=op,
                         view_source=20, sources=[{"slot": 0, "tensor": previous}])
+            if op == "TRANSPOSE":
+                for field in ("shape", "strides_bytes"):
+                    view[field][0], view[field][1] = view[field][1], view[field][0]
+                view["contiguous"] = not view["contiguous"]
+            elif op == "PERMUTE":
+                view["op_params_i32"] = [0, 1, 2, 3] + [0] * 12
             capture["tensors"].append(view)
             previous = tid
         self.tensor(capture, 30)["sources"][1]["tensor"] = previous
@@ -94,12 +111,74 @@ class SourceValidationTests(unittest.TestCase):
                 self.assertEqual(storage_chain(raw, 101), (101, 20))
                 self.assertEqual(source_dependencies(graph, raw), [[], [0]])
 
+    def test_reshape_preserves_element_count_and_requires_contiguous_input(self):
+        capture = self.metadata_views(count=1, op="RESHAPE")
+        reshaped = self.tensor(capture, 100)
+        reshaped.update(shape=[3, 7, 1, 1], strides_bytes=[4, 12, 84, 84])
+        validate_source(self.graph(capture))
+        reshaped.update(shape=[7, 2, 1, 1], elements=14, strides_bytes=[4, 28, 56, 56],
+                        span_bytes=56, logical_bytes=56)
+        with self.assertRaisesRegex(ValueError, "element count"):
+            validate_source(self.graph(capture))
+        capture = self.metadata_views(count=1, op="TRANSPOSE")
+        reshaped = deepcopy(self.tensor(capture, 20))
+        reshaped.update(id=101, op="RESHAPE", op_desc="RESHAPE", view_source=20,
+                        sources=[{"slot": 0, "tensor": 100}])
+        capture["tensors"].append(reshaped)
+        with self.assertRaisesRegex(ValueError, "contiguous"):
+            validate_source(self.graph(capture))
+
+    def test_transpose_and_permute_describe_the_actual_source_layout(self):
+        for op in ("TRANSPOSE", "PERMUTE"):
+            capture = self.metadata_views(count=1, op=op)
+            target = self.tensor(capture, 100)
+            if op == "PERMUTE":
+                # A three-cycle distinguishes GGML's source-to-result axes
+                # from the inverse mapping; a swap alone cannot do that.
+                target.update(shape=[1, 7, 3, 1], strides_bytes=[84, 4, 28, 84],
+                              contiguous=False, op_params_i32=[1, 2, 0, 3] + [0] * 12)
+            validate_source(self.graph(capture))
+            for field, value in (("shape", [7, 3, 1, 1]),
+                                 ("strides_bytes", [4, 28, 84, 84])):
+                with self.subTest(op=op, field=field):
+                    invalid = deepcopy(capture)
+                    self.tensor(invalid, 100)[field] = value
+                    with self.assertRaisesRegex(ValueError, "shape|stride|layout"):
+                        validate_source(self.graph(invalid))
+            if op == "PERMUTE":
+                for axes in ([0, 0, 2, 3], [0, 1, 2, 4], [True, 2, 0, 3], [1, 2, 0]):
+                    with self.subTest(axes=axes):
+                        invalid = deepcopy(capture)
+                        self.tensor(invalid, 100)["op_params_i32"] = axes
+                        with self.assertRaisesRegex(ValueError, "PERMUTE|permutation"):
+                            validate_source(self.graph(invalid))
+
+    def test_zero_element_metadata_remains_valid(self):
+        for op in ("RESHAPE", "TRANSPOSE", "PERMUTE"):
+            with self.subTest(op=op):
+                capture = self.copy_into_input()
+                for tensor in capture["tensors"]:
+                    if tensor["id"] in (20, 21, 22):
+                        tensor.update(shape=[0, 3, 1, 1], elements=0,
+                                      strides_bytes=[4, 0, 0, 0], span_bytes=0, logical_bytes=0)
+                metadata = deepcopy(self.tensor(capture, 21))
+                metadata.update(id=100, op=op, op_desc=op, sources=[{"slot": 0, "tensor": 21}])
+                if op == "TRANSPOSE":
+                    metadata.update(shape=[3, 0, 1, 1], strides_bytes=[0, 4, 0, 0], contiguous=False)
+                elif op == "PERMUTE":
+                    metadata["op_params_i32"] = [0, 1, 2, 3] + [0] * 12
+                capture["tensors"].append(metadata)
+                validate_source(self.graph(capture))
+
     def test_alias_operations_require_consistent_backing_and_exact_slots(self):
-        for op in ("VIEW", "RESHAPE", "PERMUTE", "TRANSPOSE", "CPY"):
+        for op in ("VIEW", "RESHAPE", "PERMUTE", "TRANSPOSE", "CPY", "SET_ROWS", "SCALE", "ADD", "MUL"):
             for corruption in ("own storage", "unrelated storage", "missing slot", "extra slot"):
+                if op in {"SCALE", "ADD", "MUL"} and corruption == "own storage":
+                    continue  # Owning and in-place forms are both valid.
                 with self.subTest(op=op, corruption=corruption):
-                    capture = self.copy_into_input() if op == "CPY" else self.metadata_views(op=op)
-                    tensor = self.tensor(capture, 21 if op == "CPY" else 101)
+                    compute = op in ("CPY", "SET_ROWS", "SCALE", "ADD", "MUL")
+                    capture = self.copy_into_input(op) if compute else self.metadata_views(op=op)
+                    tensor = self.tensor(capture, 21 if compute else 101)
                     if corruption == "own storage":
                         tensor["view_source"] = -1
                     elif corruption == "unrelated storage":
@@ -123,27 +202,136 @@ class SourceValidationTests(unittest.TestCase):
         self.assertEqual(source_dependencies(graph, raw), [[], [0]])
 
     def test_alias_operation_requires_explicit_backing_even_if_unused(self):
-        for op in ("VIEW", "RESHAPE", "PERMUTE", "TRANSPOSE", "CPY"):
+        for op in ("VIEW", "RESHAPE", "PERMUTE", "TRANSPOSE"):
             with self.subTest(op=op):
                 capture = deepcopy(self.capture)
                 view = deepcopy(self.tensor(capture, 20))
-                inputs = [20, 23] if op == "CPY" else [23]
                 view.update(id=23, op=op, op_desc=op,
-                            sources=[{"slot": slot, "tensor": tid} for slot, tid in enumerate(inputs)])
+                            sources=[{"slot": 0, "tensor": 23}])
                 capture["tensors"].append(view)
                 with self.assertRaisesRegex(ValueError, "backing storage"):
                     validate_source(self.graph(capture))
 
-    def test_copy_classification_cannot_bypass_alias_checks(self):
-        for op, desc in (("CPY", "ADD"), ("ADD", "CPY")):
-            with self.subTest(op=op, desc=desc):
-                capture = self.copy_into_input()
-                self.tensor(capture, 21).update(op=op, op_desc=desc)
-                with self.assertRaisesRegex(ValueError, "operation classification"):
-                    validate_source(self.graph(capture))
+    def test_owning_cast_source_storage_is_validated(self):
+        for elements in (0, 1):
+            with self.subTest(elements=elements):
+                capture = deepcopy(self.capture)
+                source = deepcopy(self.tensor(capture, 20))
+                source.update(id=22, shape=[elements, 1, 1, 1], elements=elements,
+                              strides_bytes=[4] + [4 * elements] * 3,
+                              span_bytes=4 * elements, logical_bytes=4 * elements)
+                cast = deepcopy(source)
+                cast.update(id=21, op="CPY", op_desc="CPY", dtype="f16",
+                            strides_bytes=[2] + [2 * elements] * 3,
+                            span_bytes=2 * elements, logical_bytes=2 * elements,
+                            sources=[{"slot": 0, "tensor": 22}, {"slot": 1, "tensor": 21}])
+                capture["tensors"].extend([source, cast])
+                capture["scheduled_nodes"] = [21, 30]
+                graph = self.graph(capture)
+                raw = validate_source(graph)
+                self.assertEqual(storage_chain(raw, 21), (21,))
+                self.assertEqual(source_dependencies(graph, raw), [[], []] if elements else [[]])
+                backing = deepcopy(cast)
+                backing.update(id=23, op="NONE", op_desc="NONE", sources=[])
+                capture["tensors"].append(backing)
+                for corruption in ("external backing", "self source"):
+                    with self.subTest(corruption=corruption):
+                        cast["view_source"] = 23 if corruption == "external backing" else -1
+                        cast["sources"][0]["tensor"] = 21 if corruption == "self source" else 22
+                        with self.assertRaisesRegex(ValueError, "owning CPY|backing storage|its own result"):
+                            validate_source(self.graph(capture))
+
+    def test_copy_counts_match_across_reshapes_formats_and_shared_storage(self):
+        capture = self.copy_into_input()
+        incoming = self.tensor(capture, 22)
+        incoming.update(dtype="f16", shape=[21, 1, 1, 1], strides_bytes=[2, 42, 42, 42],
+                        span_bytes=42, logical_bytes=42)
+        # CPY may reshape and convert its input, preserving element count.
+        validate_source(self.graph(capture))
+        for tid, elements in ((22, 20), (21, 20), (20, 22)):
+            with self.subTest(mismatched_tensor=tid):
+                invalid = deepcopy(capture)
+                tensor = self.tensor(invalid, tid)
+                size = 2 if tensor["dtype"] == "f16" else 4
+                tensor.update(shape=[elements, 1, 1, 1], elements=elements,
+                              strides_bytes=[size] + [size * elements] * 3,
+                              span_bytes=size * elements, logical_bytes=size * elements)
+                with self.assertRaisesRegex(ValueError, "element count"):
+                    validate_source(self.graph(invalid))
+        copied = self.tensor(capture, 21)
+        copied["sources"][0]["tensor"] = 20  # Existing destination, not the CPY result.
+        validate_source(self.graph(capture))
+        copied["sources"][0]["tensor"] = 21
+        with self.assertRaisesRegex(ValueError, "its own result"):
+            validate_source(self.graph(capture))
+
+    def test_in_place_operations_support_owning_nested_and_flattened_storage(self):
+        for op in ("SCALE", "ADD", "MUL"):
+            for elements in (0, 1):
+                for backing, offset in ((-1, 0), (24, 4), (22, 0)):
+                    with self.subTest(op=op, elements=elements, backing=backing):
+                        capture = deepcopy(self.capture)
+                        owner = deepcopy(self.tensor(capture, 20))
+                        owner.update(id=24, shape=[3, 1, 1, 1], elements=3,
+                                     strides_bytes=[4, 12, 12, 12], span_bytes=12, logical_bytes=12)
+                        source = deepcopy(owner)
+                        source.update(id=22, op="VIEW", op_desc="VIEW", shape=[elements, 1, 1, 1],
+                                      elements=elements, strides_bytes=[4] + [4 * elements] * 3,
+                                      span_bytes=4 * elements, logical_bytes=4 * elements,
+                                      view_source=24, view_offset_bytes=4,
+                                      sources=[{"slot": 0, "tensor": 24}])
+                        scaled = deepcopy(source)
+                        scaled.update(id=21, op=op, op_desc=op, view_source=backing,
+                                      view_offset_bytes=offset,
+                                      sources=[{"slot": slot, "tensor": 22}
+                                               for slot in range(1 if op == "SCALE" else 2)])
+                        capture["tensors"].extend([owner, source, scaled])
+                        capture["scheduled_nodes"] = [21, 30]
+                        raw = validate_source(self.graph(capture))
+                        self.assertEqual(storage_chain(raw, 21)[-1], 21 if backing == -1 else 24)
+
+    def test_owning_cast_retains_its_source_producer_dependency(self):
+        capture = deepcopy(self.capture)
+        cast = deepcopy(self.tensor(capture, 30))
+        cast.update(id=40, name="fixture.cast", op="CPY", op_desc="CPY", dtype="f16",
+                    strides_bytes=[2, 10, 30, 30], span_bytes=30, logical_bytes=30,
+                    sources=[{"slot": 0, "tensor": 30}, {"slot": 1, "tensor": 40}])
+        capture["tensors"].append(cast)
+        capture["scheduled_nodes"] = [30, 40]
+        self.assertEqual(self.dependencies(self.graph(capture)), {30: [], 40: [30]})
+        for order, error in (([40, 30], "not topological"), ([40], "missing")):
+            with self.subTest(order=order):
+                capture["scheduled_nodes"] = order
+                with self.assertRaisesRegex(ValueError, error):
+                    self.dependencies(self.graph(capture))
+
+    def test_empty_owning_cast_can_feed_a_nonempty_concat(self):
+        capture = deepcopy(self.capture)
+        source = deepcopy(self.tensor(capture, 20))
+        source.update(id=40, dtype="f16", shape=[0, 3, 1, 1], elements=0,
+                      strides_bytes=[2, 0, 0, 0], span_bytes=0, logical_bytes=0)
+        cast = deepcopy(source)
+        cast.update(id=41, op="CPY", op_desc="CPY", dtype="f32", strides_bytes=[4, 0, 0, 0],
+                    sources=[{"slot": 0, "tensor": 40}, {"slot": 1, "tensor": 41}])
+        concat = deepcopy(self.tensor(capture, 20))
+        concat.update(id=42, op="CONCAT", op_desc="CONCAT",
+                      sources=[{"slot": 0, "tensor": 41}, {"slot": 1, "tensor": 20}])
+        capture["tensors"].extend([source, cast, concat])
+        self.tensor(capture, 30)["sources"][1]["tensor"] = 42
+        capture["scheduled_nodes"] = [41, 42, 30]
+        self.assertEqual(self.dependencies(self.graph(capture)), {42: [], 30: [42]})
+
+    def test_write_operation_classification_cannot_bypass_alias_checks(self):
+        for operation in ("CPY", "SET_ROWS", "SCALE", "ADD", "MUL"):
+            for op, desc in ((operation, "SUB"), ("SUB", operation)):
+                with self.subTest(op=op, desc=desc):
+                    capture = self.copy_into_input(operation)
+                    self.tensor(capture, 21).update(op=op, op_desc=desc)
+                    with self.assertRaisesRegex(ValueError, "operation classification"):
+                        validate_source(self.graph(capture))
 
     def test_shape_metadata_and_copy_preserve_resolved_operand_offset(self):
-        for op in ("RESHAPE", "PERMUTE", "TRANSPOSE", "CPY", "VIEW"):
+        for op in ("RESHAPE", "PERMUTE", "TRANSPOSE", "CPY", "VIEW", "SET_ROWS", "SCALE", "ADD", "MUL"):
             with self.subTest(op=op):
                 capture = self.copy_into_input()
                 for tensor in capture["tensors"]:
@@ -154,10 +342,19 @@ class SourceValidationTests(unittest.TestCase):
                 source = deepcopy(self.tensor(capture, 21))
                 source.update(id=23, op="VIEW", op_desc="VIEW", sources=[{"slot": 0, "tensor": 20}])
                 capture["tensors"].append(source)
-                inputs = [22, 23] if op == "CPY" else [20 if op == "VIEW" else 23]
+                if op == "SET_ROWS":
+                    indices = deepcopy(source)
+                    indices.update(id=24, op="NONE", op_desc="NONE", dtype="i64", sources=[],
+                                   view_source=-1, strides_bytes=[8] * 4, span_bytes=8, logical_bytes=8)
+                    capture["tensors"].append(indices)
+                inputs = ([22, 23] if op == "CPY" else [23, 22] if op in {"ADD", "MUL"}
+                          else [22, 24, 23] if op == "SET_ROWS"
+                          else [20 if op == "VIEW" else 23])
                 target = self.tensor(capture, 21)
                 target.update(op=op, op_desc=op,
                               sources=[{"slot": slot, "tensor": tid} for slot, tid in enumerate(inputs)])
+                if op == "PERMUTE":
+                    target["op_params_i32"] = [0, 1, 2, 3] + [0] * 12
                 capture["scheduled_nodes"] = [23, 21, 30]
                 # Both zero-offset descriptors are valid; the root has space for
                 # a four-byte shift, so bounds alone cannot detect the contradiction.
@@ -266,6 +463,28 @@ class SourceValidationTests(unittest.TestCase):
                 self.tensor(capture, 30)["sources"][1]["slot"] = slot
                 with self.assertRaises(ValueError):
                     validate_source(self.graph(capture))
+
+    def test_weight_buffer_requires_a_captured_boolean(self):
+        for flag in (True, False, "false", 0, 1, None, [], {}):
+            with self.subTest(flag=flag):
+                capture = deepcopy(self.capture)
+                self.tensor(capture, 10)["weight_buffer"] = flag
+                if type(flag) is bool:
+                    validate_source(self.graph(capture))
+                else:
+                    with self.assertRaisesRegex(ValueError, "weight_buffer|boolean"):
+                        validate_source(self.graph(capture))
+
+    def test_matmul_requires_own_storage_even_when_not_scheduled(self):
+        capture = deepcopy(self.capture)
+        owner = deepcopy(self.tensor(capture, 20))
+        owner.update(id=40, name="fixture.unrelated")
+        capture["tensors"].append(owner)
+        capture["scheduled_nodes"] = []
+        validate_source(self.graph(capture))
+        self.tensor(capture, 30)["view_source"] = 40
+        with self.assertRaisesRegex(ValueError, "MUL_MAT|own"):
+            validate_source(self.graph(capture))
 
     def test_shape_and_element_count_are_validated_globally(self):
         changes = ({"shape": [7.0, 5, 1, 1]}, {"shape": [7, 5, True, 1]},
