@@ -17,7 +17,8 @@ sys.path[:0] = [str(ROOT / "engine"), str(ROOT / "core")]
 
 from cdfg import Graph
 from sbengine.codegen.lower import compile_graph
-from sbengine.codegen.movement import MovementPlan, StubTiledMatmul, TargetMemory
+from sbengine.codegen.movement import MovementPlan, TargetMemory
+from sbengine.codegen.tile import TiledMatmul
 from sbengine.codegen.movement_check import check
 
 DEFAULT_CAPTURES = ROOT / "results/2026-09-27_1839_windows-2/graphs/pp128-fa-on"
@@ -84,7 +85,7 @@ def main(argv=None):
                   file=sys.stderr, flush=True)
             start = time.monotonic()
             # Ask the planner for its allocation rather than duplicating its formula.
-            tiled = StubTiledMatmul(representative, tm, tn, tk)
+            tiled = TiledMatmul(representative, tm, tn, tk)
             probe = MovementPlan(tiled, TargetMemory(sram_bytes=1 << 60))
             needed = probe.sram_used
             fits = needed <= args.sram_bytes
