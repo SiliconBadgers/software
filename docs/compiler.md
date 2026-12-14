@@ -97,3 +97,5 @@ Additional component checks are listed in [tests/README.md](../tests/README.md).
 
 Buffer assignment, transfers and wait targets for one tiled matmul (issue 28,
 item E) are described in [compiler-movement.md](compiler-movement.md).
+Their binary records, and the checks the Matrix and Memory units apply to them,
+are described in [compiler-encode.md](compiler-encode.md).
